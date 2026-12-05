@@ -52,6 +52,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import (
     FunctionCallData,
     FunctionCallOutputData,
+    NativeInputReceipt,
     TerminalCommandSubmission,
     parse_item_data,
 )
@@ -3673,6 +3674,7 @@ async def _persist_external_conversation_item_unlocked(
     cleared_pending_id: str | None = None
     drained: pending_inputs.DrainedInput | None = None
     match_method: str | None = None
+    joined: list[pending_inputs.DrainedInput] = []
     # Every drain below holds its entries in place (``hold=True``): they keep
     # their slot until the append settles, so a failed append restores the
     # queue exactly and a refill meanwhile cannot evict them. Older entries a
@@ -3691,13 +3693,22 @@ async def _persist_external_conversation_item_unlocked(
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
+        fingerprints = body.data.get("attachment_input_fingerprints")
         matched = pending_inputs.resolve_matching_text(
             session_id,
             text,
             hold=True,
+            antigravity_joined=(
+                item.stable_id is not None
+                and not agent_message_candidate
+                and native_agent is not None
+                and native_agent.harness == "antigravity-native"
+            ),
+            attachment_input_fingerprints=fingerprints if isinstance(fingerprints, dict) else None,
             claude_commands=native_agent is not None and native_agent.harness == "claude-native",
         )
         drained = matched.matched
+        joined = matched.joined
         match_method = matched.match_method
         if agent_message_candidate:
             # Ambiguous markup can be direct terminal input. Only its exact
@@ -3802,29 +3813,71 @@ async def _persist_external_conversation_item_unlocked(
     # back deduplicated and its queue entries are unheld.
     try:
         skipped_new_items = _build_skipped_native_items(session_id, conv, skipped_pending)
-        batch = [*skipped_new_items, item, *claude_subagent_completion_markers(item)]
+        mirror_items = [item]
+        if joined:
+            assert drained is not None and item.stable_id is not None
+            assert isinstance(item.data, MessageData)
+            # Keep the source-derived anchor unchanged for retries. Store each
+            # original with its own identity in the same transaction, rather
+            # than adding an aggregate bubble or inventing extra turns.
+            anchor_id = item.stable_id
+            mirror_items = []
+            for index, entry in enumerate([drained, *joined]):
+                member_id = anchor_id
+                if index:
+                    member_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{anchor_id}:joined:{index}").hex
+                data = item.data.model_copy(
+                    update={
+                        "content": entry.content,
+                        "origin": entry.origin,
+                        "native_input_receipt": NativeInputReceipt(
+                            pending_id=entry.pending_id, stable_id=entry.stable_id
+                        ),
+                    }
+                )
+                mirror_items.append(
+                    item.model_copy(
+                        update={
+                            "data": data,
+                            "stable_id": member_id,
+                            "replaces_pending_id": entry.stable_id,
+                            "created_by": entry.created_by,
+                        }
+                    )
+                )
+            item = mirror_items[0]
+        batch = [*skipped_new_items, *mirror_items, *claude_subagent_completion_markers(item)]
         pending_background_title = prepare_background_session_title(
             coordinator=background_title_coordinator,
             conversation=conv,
             event=SessionEventInput(type=item.type, data=item.data.model_dump()),
             enabled=enabled and (drained is None or drained.background_titles_enabled),
         )
-        persisted_items = await asyncio.to_thread(conversation_store.append, session_id, batch)
+        if joined:
+            persisted_items = await asyncio.to_thread(
+                conversation_store.append, session_id, batch, dedupe_anchor=item.stable_id
+            )
+        else:
+            persisted_items = await asyncio.to_thread(conversation_store.append, session_id, batch)
     except Exception:
         # Nothing was committed: unhold every drained entry so the forwarder's
         # retry drains the same entries and surfaces the same undelivered
         # messages.
         _restore_drained_inputs(
-            session_id, [*skipped_pending, *uncertain_pending, *held_older], drained
+            session_id, [*skipped_pending, *uncertain_pending, *held_older, drained, *joined], None
         )
         raise
-    persisted = persisted_items[len(skipped_new_items)]
+    if joined and len(persisted_items) == 1:
+        # Another writer committed the anchor after the pre-drain lookup.
+        persisted = persisted_items[0]
+    else:
+        persisted = persisted_items[len(skipped_new_items)]
     if persisted.deduplicated:
         # A re-post of an already-committed item: nothing new to render or
         # title. Every pending entry consumed above belongs to a LATER user
         # message.
         _restore_drained_inputs(
-            session_id, [*skipped_pending, *uncertain_pending, *held_older], drained
+            session_id, [*skipped_pending, *uncertain_pending, *held_older, drained, *joined], None
         )
         await record_claude_subagent_return(session_id, persisted, conversation_store)
         return persisted.id
@@ -3832,7 +3885,7 @@ async def _persist_external_conversation_item_unlocked(
     # record — their mirror may already have been attributed by position);
     # older messages a slash command jumped over are still on their way and
     # go back into play.
-    _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
+    _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained, *joined])
     _restore_drained_inputs(session_id, held_older, None)
     # Typed in the terminal: no queued message, not even by position, matched it.
     if (
@@ -3849,7 +3902,7 @@ async def _persist_external_conversation_item_unlocked(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-    if item.replaces_pending_id is not None and conv.host_id is not None:
+    if conv.host_id is not None and any(row.replaces_pending_id for row in mirror_items):
         # A saved startup input's receipt frees the next one queued behind it.
         wake_startup_worker(conv.host_id)
     # Not a duplicate: publish side effects for each skipped pair. Items are
@@ -3917,6 +3970,22 @@ async def _persist_external_conversation_item_unlocked(
     _publish_persisted_external_item(
         session_id, body, persisted, cleared_pending_id=cleared_pending_id
     )
+    for entry, member in zip(
+        joined,
+        persisted_items[len(skipped_new_items) + 1 : len(skipped_new_items) + len(mirror_items)],
+        strict=True,
+    ):
+        log_input_event(
+            _logger,
+            "native_input_settled",
+            session_id=session_id,
+            attributes=pending_inputs.delivery_attributes(entry),
+            outcome="native_transcript_matched",
+            item_id=member.id,
+            response_id=member.response_id,
+            match_method=match_method,
+        )
+        _publish_input_consumed(session_id, member, cleared_pending_id=entry.pending_id)
     await _drive_terminal_resolved_elicitation_from_store(
         session_id, persisted, conversation_store
     )
@@ -4424,7 +4493,7 @@ async def _commit_undelivered_input_content(
 
 def _restore_drained_inputs(
     session_id: str,
-    skipped: list[pending_inputs.DrainedInput],
+    skipped: Sequence[pending_inputs.DrainedInput | None],
     drained: pending_inputs.DrainedInput | None,
 ) -> None:
     """

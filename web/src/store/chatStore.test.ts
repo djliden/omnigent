@@ -10945,6 +10945,72 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       setSessionHost(id, null);
     });
 
+    it("settles only named joined inputs across a reconnect and late receipt", async () => {
+      workspaceMode();
+      const id = "conv_rekey_joined";
+      const before = userMessage("pre_join", "before the gap");
+      const a = {
+        ...userMessage("joined_a", "first"),
+        native_input_receipt: { pending_id: "pending_a", stable_id: "stable_a" },
+      };
+      const b = {
+        ...userMessage("joined_b", "second"),
+        native_input_receipt: { pending_id: "pending_b", stable_id: "stable_b" },
+      };
+      const reply = assistantMessage("joined_reply", "read both");
+      const unread = { ...postedBubble("pending_unread", "second"), replayed: true };
+      const racing = {
+        ...postedBubble("local_racing", "second"),
+        stableId: "stable_racing",
+        posted: false,
+      };
+      seedSession(id, [before]);
+      const extras = new Map<string, Record<string, unknown>>([[id, { host_id: null }]]);
+      const route = routeKeyedStreamOpens({ snapshotExtras: extras });
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: id,
+        abortController: controller,
+        blocks: itemsToBlocks([before]),
+        pendingUserMessages: [
+          unread,
+          postedBubble("pending_a", "first"),
+          { ...postedBubble("local_b", "second"), stableId: "stable_b" },
+        ],
+      });
+      const loop = startStreamPump(id, controller, setState, getState);
+      await drainAsync();
+
+      seedSessionItems(id, [before, a, b, reply]);
+      extras.set(id, {
+        host_id: "host_b",
+        pending_inputs: [{ pending_id: unread.tempId, content: unread.content }],
+      });
+      setSessionHost(id, "host_b");
+      useChatStore.setState((s) => ({ pendingUserMessages: [...s.pendingUserMessages, racing] }));
+      await drainAsync(50);
+      expect(useChatStore.getState().pendingUserMessages).toEqual([unread, racing]);
+      expect(useChatStore.getState().blocks.map((block) => block.ctx.itemId)).toEqual([
+        before.id,
+        a.id,
+        b.id,
+        reply.id,
+      ]);
+
+      route.sinks[1]!.push(
+        sse("session.input.consumed", {
+          data: { item_id: b.id, type: "message", cleared_pending_id: "pending_b", data: b },
+        }),
+      );
+      await drainAsync();
+      expect(useChatStore.getState().pendingUserMessages).toEqual([unread, racing]);
+      expect(
+        useChatStore.getState().blocks.filter((block) => block.ctx.itemId === b.id),
+      ).toHaveLength(1);
+      await teardown(controller, loop);
+      setSessionHost(id, null);
+    });
+
     it.each([
       { replayedLoop: false, humanCommitted: false, replayedHuman: true },
       { replayedLoop: true, humanCommitted: false, replayedHuman: true },
@@ -16560,6 +16626,28 @@ describe("a send cut off by a reload", () => {
 
     expect(useChatStore.getState().failedSendDraft).toBeNull();
     expect(peekUnsentSend("conv_reload")).toBeNull();
+  });
+
+  it("cold draft recovery uses the joined receipt stable ID, not its item ID or text", async () => {
+    seedSession("conv_reload", [
+      {
+        ...userMessage("resp_joined", "retry this"),
+        id: "joined_item",
+        native_input_receipt: { pending_id: "pending_joined", stable_id: "stable_joined" },
+      },
+    ]);
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_other",
+      text: "retry this",
+      authorId: "user_a",
+    });
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_joined",
+      text: "retry this",
+      authorId: "user_a",
+    });
+    await useChatStore.getState().switchTo("conv_reload");
+    expect(useChatStore.getState().failedSendDraft?.stableId).toBe("stable_other");
   });
 
   it("restores a send even when pending_inputs holds the same text", async () => {

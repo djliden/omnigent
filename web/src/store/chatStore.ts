@@ -6030,6 +6030,7 @@ async function bindStream(
     const unsentDraft = hydratePending ? unsentSendToRestore(id, items) : null;
     set((state) => {
       const currentBlocks = withoutNativePreviews(state.blocks, snapshotNativeMessageIds);
+      const inputReceipts = nativeInputReceipts(items, currentBlocks);
       const bindingPatch = sessionBindingPatch(session, state, launchBeforeFetch);
       const racedOptions = racedNativeModelOptions.get(id);
       const catalogWonBindRace =
@@ -6104,12 +6105,18 @@ async function bindStream(
       if (!hydratePending) {
         candidatePending = state.pendingUserMessages;
       } else {
-        const serverPending = (session.pendingInputs ?? []).map(toPending);
+        const serverPending = settleNativeInputReceipts(
+          (session.pendingInputs ?? []).map(toPending),
+          inputReceipts,
+        );
         // One-to-one consumption so two identical queued sends still match
         // pairwise. Content (not text) equality so image-only messages
         // correlate too.
         const unmatchedServer = serverPending.map((p) => contentKeyOf(p.content));
-        const unknownToServer = state.pendingUserMessages.filter((p) => {
+        const unknownToServer = settleNativeInputReceipts(
+          state.pendingUserMessages,
+          inputReceipts,
+        ).filter((p) => {
           const i = unmatchedServer.indexOf(contentKeyOf(p.content));
           if (i === -1) return true;
           unmatchedServer.splice(i, 1);
@@ -6135,7 +6142,11 @@ async function bindStream(
       // destroy state and restore bubbles from a stash, which could collide
       // with an older identical message in history.)
       const dedupePending = hydratePending && candidatePending.length > 0;
-      const committedUserTexts = dedupePending ? committedUserTextsOf(allBlocks) : [];
+      const committedUserTexts = dedupePending
+        ? committedUserTextsOf(
+            allBlocks.filter((b) => !b.ctx.itemId || !inputReceipts.has(b.ctx.itemId)),
+          )
+        : [];
       const countEndsWith = (texts: string[], suffix: string): number =>
         texts.reduce((n, c) => (c.endsWith(suffix) ? n + 1 : n), 0);
       const snapshotPending: PendingUserMessage[] = dedupePending
@@ -6968,6 +6979,60 @@ function mergeReconnectWindow(windowBlocks: AnyBlock[], tail: AnyBlock[]): AnyBl
   return [...merged, ...liveTail];
 }
 
+function nativeInputReceipt(value: unknown): { pendingId: string; stableId?: string } | null {
+  if (value === null || typeof value !== "object" || !("pending_id" in value)) return null;
+  if (typeof value.pending_id !== "string" || value.pending_id.length === 0) return null;
+  const stableId =
+    "stable_id" in value && typeof value.stable_id === "string" ? value.stable_id : undefined;
+  return { pendingId: value.pending_id, stableId };
+}
+
+function nativeInputReceipts(items: readonly ConversationItem[], blocks: readonly AnyBlock[] = []) {
+  const receipts = new Map<string, NonNullable<ReturnType<typeof nativeInputReceipt>>>();
+  for (const item of items) {
+    if (!isMessageItem(item) || item.role !== "user") continue;
+    const receipt = nativeInputReceipt(item.native_input_receipt);
+    if (receipt !== null) receipts.set(item.id, receipt);
+  }
+  for (const block of blocks) {
+    if (block.type === "user_message" && block.ctx.itemId && block.nativeInputReceipt) {
+      receipts.set(block.ctx.itemId, block.nativeInputReceipt);
+    }
+  }
+  return receipts;
+}
+
+function deliveredNativeInputIds(
+  items: readonly ConversationItem[],
+  receipts: ReturnType<typeof nativeInputReceipts>,
+): Set<string> {
+  const ids = new Set(items.map((item) => item.id));
+  for (const { stableId } of receipts.values()) {
+    if (stableId) ids.add(stableId);
+  }
+  return ids;
+}
+
+function settleNativeInputReceipts(
+  pending: PendingUserMessage[],
+  receipts: ReturnType<typeof nativeInputReceipts>,
+): PendingUserMessage[] {
+  if (receipts.size === 0) return pending;
+  const pendingIds = new Set<string>();
+  const stableIds = new Set<string>();
+  for (const receipt of receipts.values()) {
+    pendingIds.add(receipt.pendingId);
+    if (receipt.stableId) stableIds.add(receipt.stableId);
+  }
+  const remaining = pending.filter(
+    (p) =>
+      !pendingIds.has(p.tempId) &&
+      !(p.pendingId && pendingIds.has(p.pendingId)) &&
+      !(p.stableId && stableIds.has(p.stableId)),
+  );
+  return remaining.length === pending.length ? pending : remaining;
+}
+
 /**
  * Reconnect fallback when the disconnect gap outran the incremental
  * backfill cap: replace the history window wholesale from one fresh window
@@ -7010,15 +7075,18 @@ async function rehydrateWindowOnReconnect(
   snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
   const freshBlocks = itemsToBlocks(fresh.items);
   const snapshotPending = pendingElicitationBlocksFromSnapshot(session);
-  const freshItemIds = new Set(fresh.items.map((it) => it.id));
+  const receipts = nativeInputReceipts(fresh.items);
+  const deliveredIds = deliveredNativeInputIds(fresh.items, receipts);
   const gapUserTexts = committedUserTextsOf(
-    freshBlocks.filter((b) => b.ctx.itemId && !preGapIds.has(b.ctx.itemId)),
+    freshBlocks.filter(
+      (b) => b.ctx.itemId && !preGapIds.has(b.ctx.itemId) && !receipts.has(b.ctx.itemId),
+    ),
   );
   set((s) => {
     const rid = s.activeResponse?.state === "streaming" ? s.activeResponse.responseId : null;
     const currentBlocks = withoutDeliveredSendFailureCards(
       withoutNativePreviews(s.blocks, snapshotNativeMessageIds),
-      freshItemIds,
+      deliveredIds,
       gapUserTexts,
       session,
     );
@@ -7046,12 +7114,14 @@ async function rehydrateWindowOnReconnect(
         preGapElicitations.cards,
         id,
       ) ?? merged;
+    const shellSettlement = recoverShellInputs(s, freshBlocks);
     return {
       ...statusPatch,
       // Same persisted-item evidence as the reconnect path: a rehydrated item
       // can be a send whose POST died in the gap.
-      ...reconcileSendDraftWithSnapshot(s, freshItemIds, session),
-      ...recoverShellInputs(s, freshBlocks),
+      ...reconcileSendDraftWithSnapshot(s, deliveredIds, session),
+      ...shellSettlement,
+      pendingUserMessages: settleNativeInputReceipts(shellSettlement.pendingUserMessages, receipts),
       blocks:
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
       loadedItemIds: fresh.items.map((item) => item.id),
@@ -7250,6 +7320,8 @@ async function reconcileOnReconnect(
   const snapshotBlocks = itemsToBlocks(items);
   const snapshotPending = pendingElicitationBlocksFromSnapshot(session);
   const snapshotItemIds = new Set(items.map((it) => it.id));
+  const receipts = nativeInputReceipts(items);
+  const deliveredIds = deliveredNativeInputIds(items, receipts);
   set((s) => {
     const currentBlocks = withoutNativePreviews(s.blocks, snapshotNativeMessageIds);
     const seen = new Set(
@@ -7283,14 +7355,15 @@ async function reconcileOnReconnect(
       // A gap-committed item can be a send whose POST died in the gap: it
       // retracts the draft, or marks it refused when the snapshot says the
       // runner rejected the forward (see `reconcileSendDraftWithSnapshot`).
-      ...reconcileSendDraftWithSnapshot(s, snapshotItemIds, session),
+      ...reconcileSendDraftWithSnapshot(s, deliveredIds, session),
       ...shellSettlement,
     };
     // `session.input.consumed` is not replayed, so recovered user blocks are
     // the durable equivalent of its FIFO acknowledgement. A message no human
     // typed (a /loop run) settles its own replayed entry, never the FIFO head.
-    let pending = shellSettlement.pendingUserMessages;
+    let pending = settleNativeInputReceipts(shellSettlement.pendingUserMessages, receipts);
     for (const block of unseen) {
+      if (block.ctx.itemId && receipts.has(block.ctx.itemId)) continue;
       if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
       if (block.origin === undefined) {
         const humanIndex = pending.findIndex((p) => p.origin === undefined);
@@ -7336,8 +7409,8 @@ async function reconcileOnReconnect(
     }
     nextBlocks = withoutDeliveredSendFailureCards(
       nextBlocks,
-      snapshotItemIds,
-      committedUserTextsOf(unseen),
+      deliveredIds,
+      committedUserTextsOf(unseen.filter((b) => !b.ctx.itemId || !receipts.has(b.ctx.itemId))),
       session,
     );
     // Recover elicitation state the dead socket swallowed: gap-fired
@@ -9182,14 +9255,12 @@ function unsentSendToRestore(
       stored.filter((send) => queuedHere.has(send.stableId)),
     );
   }
-  const deliveredIds = new Set(
-    items.flatMap((item) => [
-      item.id,
-      ...(isTerminalCommandItem(item) && item.kind === "input" && item.submission?.stable_id
-        ? [item.submission.stable_id]
-        : []),
-    ]),
-  );
+  const deliveredIds = deliveredNativeInputIds(items, nativeInputReceipts(items, current?.blocks));
+  for (const item of items) {
+    if (isTerminalCommandItem(item) && item.kind === "input" && item.submission?.stable_id) {
+      deliveredIds.add(item.submission.stable_id);
+    }
+  }
   // Identity can resolve after a live acknowledgement, before its block flushes.
   for (const shell of current?.settledShellInputs ?? []) {
     if (shell.stableId) deliveredIds.add(shell.stableId);
@@ -9376,6 +9447,7 @@ function committedUserBlock(
   createdBy?: string,
   createdAtS?: number,
   origin?: string,
+  receipt?: UserMessageBlock["nativeInputReceipt"],
 ): UserMessageBlock {
   return {
     type: "user_message",
@@ -9396,6 +9468,7 @@ function committedUserBlock(
     },
     content,
     stableKey,
+    ...(receipt ? { nativeInputReceipt: receipt } : {}),
     ...(origin !== undefined ? { origin } : {}),
   };
 }
@@ -10342,24 +10415,29 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // its arrival proves that send was delivered, so retract the draft
       // before it (re)populates the composer with an already-sent prompt,
       // and drop the send's failure card.
-      if (inFlightSends.has(event.itemId)) inFlightSends.set(event.itemId, true);
+      const receipt = nativeInputReceipt(event.data.native_input_receipt);
+      const deliveredIds = new Set([event.itemId]);
+      if (receipt?.stableId) deliveredIds.add(receipt.stableId);
+      for (const id of deliveredIds) {
+        if (inFlightSends.has(id)) inFlightSends.set(id, true);
+        for (const listener of deliveredSendListeners) listener(id);
+      }
       for (const listener of deliveredSendListeners) {
-        listener(event.itemId);
         if (event.clearedPendingId) listener(event.clearedPendingId);
       }
       applyToConversation((s) => {
-        const committedIds = new Set([event.itemId]);
         // A late copy of an item already shown is not a new message.
-        const content = hasCommittedItem(s.blocks, event.itemId)
-          ? null
-          : userContentFromEvent(event);
+        const content =
+          receipt !== null || hasCommittedItem(s.blocks, event.itemId)
+            ? null
+            : userContentFromEvent(event);
         const blocks = withoutDeliveredSendFailureCards(
           s.blocks,
-          committedIds,
+          deliveredIds,
           content === null ? [] : [messageContentText(content)],
         );
         return {
-          ...retractDeliveredSendDraft(s, committedIds, "consumed"),
+          ...retractDeliveredSendDraft(s, deliveredIds, "consumed"),
           ...(blocks === s.blocks ? {} : { blocks }),
         };
       });
@@ -10404,6 +10482,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         // An older server's skip receipt names a `!cmd` bubble its shell input already
         // cleared: it owns no bubble, and the FIFO head belongs to a later message.
         const named = event.clearedPendingId;
+        const pendingIndex = s.pendingUserMessages.findIndex(
+          (p) =>
+            (!!named && (p.tempId === named || p.pendingId === named)) ||
+            (receipt?.stableId !== undefined && p.stableId === receipt.stableId),
+        );
         const settledShell =
           !!named &&
           s.settledShellInputs.some(
@@ -10421,21 +10504,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // dropping it strands a duplicate user bubble at the transcript tail.
           // Same precision order as below (named entry, then FIFO head), minus
           // the append.
-          const cleared = event.clearedPendingId;
-          const at = cleared
-            ? s.pendingUserMessages.findIndex(
-                (p) => p.tempId === cleared || p.pendingId === cleared,
-              )
-            : -1;
-          if (at >= 0) {
+          if (pendingIndex >= 0) {
             return {
-              pendingUserMessages: [
-                ...s.pendingUserMessages.slice(0, at),
-                ...s.pendingUserMessages.slice(at + 1),
-              ],
+              pendingUserMessages: s.pendingUserMessages.filter(
+                (_, index) => index !== pendingIndex,
+              ),
             };
           }
-          if (settledShell) return {};
+          if (settledShell || receipt !== null) return {};
           // FIFO-head fallback — same marker guard as the promote path below. A
           // mirrored system marker (the vendor CLI's own `[Request interrupted
           // by user]` record) is synthesized by the CLI, owns no pending entry,
@@ -10454,35 +10530,30 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         }
 
         // 1. Drop by id when the server names the drained entry.
-        const cleared = event.clearedPendingId;
-        if (cleared) {
-          const idx = s.pendingUserMessages.findIndex(
-            (p) => p.tempId === cleared || p.pendingId === cleared,
-          );
-          if (idx >= 0) {
-            const matched = s.pendingUserMessages[idx]!;
-            const content = committedContentFor(event, matched.content);
-            if (content === null) return {};
-            return {
-              pendingUserMessages: [
-                ...s.pendingUserMessages.slice(0, idx),
-                ...s.pendingUserMessages.slice(idx + 1),
-              ],
-              // stableKey = the optimistic bubble's temp id → the
-              // promoted bubble keeps the same React key (no remount).
-              blocks: [
-                ...s.blocks,
-                committedUserBlock(
-                  event.itemId,
-                  content,
-                  matched.tempId,
-                  event.createdBy ?? matched.author,
-                  matched.createdAtS,
-                  origin,
-                ),
-              ],
-            };
-          }
+        if (pendingIndex >= 0) {
+          const matched = s.pendingUserMessages[pendingIndex]!;
+          const content = committedContentFor(event, matched.content);
+          if (content === null) return {};
+          return {
+            pendingUserMessages: [
+              ...s.pendingUserMessages.slice(0, pendingIndex),
+              ...s.pendingUserMessages.slice(pendingIndex + 1),
+            ],
+            // stableKey = the optimistic bubble's temp id → the
+            // promoted bubble keeps the same React key (no remount).
+            blocks: [
+              ...s.blocks,
+              committedUserBlock(
+                event.itemId,
+                content,
+                matched.tempId,
+                event.createdBy ?? matched.author,
+                matched.createdAtS,
+                origin,
+                receipt ?? undefined,
+              ),
+            ],
+          };
         }
 
         // 2. FIFO head fallback (id not adopted yet / cross-client).
@@ -10495,6 +10566,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    branch 1 and never reaches this fallback.
         const head =
           settledShell ||
+          receipt !== null ||
           ownsNoBubble ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent)) ||
@@ -10534,6 +10606,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
               event.createdBy,
               undefined,
               origin,
+              receipt ?? undefined,
             ),
           ],
         };

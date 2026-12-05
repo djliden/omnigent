@@ -50,6 +50,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
 )
+from omnigent.inner.message_content import join_text_blocks, normalize_message_content
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
     INPUT_FIELDS,
@@ -1808,10 +1809,10 @@ def _extract_injection_content(
         # A textless newest message must never replay an older user request.
         content = newest_user.get("content") if newest_user is not None else None
     if preserve_content_blocks:
-        return _normalize_message_content(content, preserve_content_blocks=True)
+        return normalize_message_content(content, preserve_content_blocks=True)
     if isinstance(content, str):
         return content
-    return _join_text_blocks(content) if isinstance(content, list) else ""
+    return join_text_blocks(content) if isinstance(content, list) else ""
 
 
 def _translate_input_to_messages(
@@ -1839,7 +1840,7 @@ def _translate_input_to_messages(
     if history_messages:
         return history_messages
 
-    content = _normalize_message_content(
+    content = normalize_message_content(
         input_value, preserve_content_blocks=preserve_content_blocks
     )
     return [{"role": "user", "content": content}]
@@ -1882,7 +1883,7 @@ def _extract_role_keyed_messages(
         if not _is_role_keyed_message(item):
             continue
         role = item["role"]
-        content = _normalize_message_content(
+        content = normalize_message_content(
             item.get("content"), preserve_content_blocks=preserve_content_blocks
         )
         is_initiating_user = role == "user" and item is input_value[-1]
@@ -1942,48 +1943,9 @@ def _tool_result_message(item: dict[str, Any]) -> Message:
     return message
 
 
-_MULTIMODAL_BLOCK_TYPES: frozenset[str] = frozenset({"input_image", "input_file", "input_audio"})
-
-
-def _normalize_message_content(
-    content: Any,
-    *,
-    preserve_content_blocks: bool = False,
-) -> str | list[dict[str, Any]]:
-    """Keep blocks for opted-in executors and attachments; otherwise join plain text."""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    if preserve_content_blocks:
-        return content
-
-    has_multimodal = any(
-        isinstance(block, dict) and block.get("type") in _MULTIMODAL_BLOCK_TYPES
-        for block in content
-    )
-    if has_multimodal:
-        return content
-    return _join_text_blocks(content)
-
-
 def _is_role_keyed_message(item: Any) -> bool:
     """Whether *item* is a conversation-shaped ``message`` item that carries a ``role``."""
     return isinstance(item, dict) and item.get("type") == "message" and "role" in item
-
-
-def _join_text_blocks(blocks: list[Any]) -> str:
-    """Join the ``text`` of dict content blocks with newlines, skipping non-text blocks."""
-    parts: list[str] = []
-    for block in blocks:
-        if not isinstance(block, dict):
-            continue
-        text_value = block.get("text")
-        if isinstance(text_value, str):
-            parts.append(text_value)
-    return "\n".join(parts)
 
 
 def _serialize_args(args: dict[str, Any]) -> str:

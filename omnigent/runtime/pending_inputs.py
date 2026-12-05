@@ -108,17 +108,20 @@ lease still expires. Failure, rejection, or cancellation retires its shell input
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
+from omnigent.harnesses.antigravity_native.paste import assemble_input_text, normalize_paste_text
+from omnigent.inner.message_content import normalize_message_content
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
 
@@ -269,6 +272,7 @@ class MatchedDrain:
     :param skipped: Older entries the match jumped over that are known to be
         lost: no mirror of theirs can still arrive, so the caller records them
         as undelivered.
+    :param joined: Additional members of an exact Antigravity join, in order.
     :param uncertain: Older entries the match jumped over that are not known to
         be lost, so they are drained without being declared undelivered. Either
         they were queued when an unmatched mirror drained by position (that
@@ -281,6 +285,7 @@ class MatchedDrain:
     skipped: list[DrainedInput]
     uncertain: list[DrainedInput] = field(default_factory=list)
     match_method: str | None = None
+    joined: list[DrainedInput] = field(default_factory=list)
 
 
 @dataclass
@@ -898,6 +903,8 @@ def resolve_matching_text(
     hold: bool = False,
     shell_command: bool = False,
     claude_commands: bool = False,
+    antigravity_joined: bool = False,
+    attachment_input_fingerprints: Mapping[str, object] | None = None,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -924,6 +931,10 @@ def resolve_matching_text(
     :param claude_commands: The session runs Claude Code, so its own commands
         (``!`` shell commands and bare exit words) are not known lost either
         when a later match jumps over them; see :func:`_is_command_entry`.
+    :param antigravity_joined: After both single-message passes miss, try an
+        exact newline join of consecutive Antigravity submissions.
+    :param attachment_input_fingerprints: Exact executor payload fingerprints keyed
+        by the server-generated delivery attempt. Attachment spans require one.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -941,6 +952,9 @@ def resolve_matching_text(
         return MatchedDrain(matched=None, skipped=[])
     with _lock:
         now = _now()
+        # Retain expired slots as barriers for this match even if eviction below
+        # removes them from the live queue.
+        slots = list(_pending.get(conversation_id, {}).items()) if antigravity_joined else []
         _evict_stale_locked(conversation_id, now)
         entries = _pending.get(conversation_id)
         if entries is None:
@@ -981,8 +995,18 @@ def resolve_matching_text(
                 ):
                     marker_matches.append(index)
             match_index = _prefer_live(marker_matches, interrupted)
+        joined_entries: list[tuple[str, _Entry]] = []
         if match_index is None:
-            return MatchedDrain(matched=None, skipped=[])
+            if antigravity_joined and not shell_command:
+                joined_entries = _match_antigravity_join(
+                    slots, text, now, attachment_input_fingerprints or {}
+                )
+            if not joined_entries:
+                return MatchedDrain(matched=None, skipped=[])
+            match_index = next(
+                i for i, (pid, _) in enumerate(ordered) if pid == joined_entries[0][0]
+            )
+            match_method = "antigravity_joined_text"
         # Bound one drain's work: report at most a cap's worth of skipped
         # entries (oldest first) and leave the rest queued for later drains, so
         # a queue that overflowed after a rolled-back append never yields an
@@ -991,7 +1015,11 @@ def resolve_matching_text(
             [] if shell_command else ordered[:match_index][:_MAX_ENTRIES_PER_CONVERSATION]
         )
         matched_id, matched_entry = ordered[match_index]
-        for pending_id, entry in [*skipped_entries, (matched_id, matched_entry)]:
+        for pending_id, entry in [
+            *skipped_entries,
+            (matched_id, matched_entry),
+            *joined_entries[1:],
+        ]:
             if hold:
                 entry.held = True
             else:
@@ -1016,7 +1044,96 @@ def resolve_matching_text(
             match_method=match_method,
             skipped=lost,
             uncertain=uncertain,
+            joined=[_drained_input(entry) for _, entry in joined_entries[1:]],
         )
+
+
+def _match_antigravity_join(
+    entries: list[tuple[str, _Entry]],
+    mirror: str,
+    now: float,
+    fingerprints: Mapping[str, object],
+) -> list[tuple[str, _Entry]]:
+    """
+    Require a unique compatible span before settling an exact, eligible group.
+
+    The legacy single match runs first. At this stage a compatible singleton
+    is a veto, not a new settlement path. Also test held/interrupted/uncertain
+    slots as possible competing echoes, without allowing them into a group.
+    An unverified file can only start with a rendered marker: exclude it when
+    that prefix is absent, otherwise refuse to guess what span it accounts for.
+    """
+    if "\n" not in mirror:
+        return []
+    candidates: list[str | tuple[int, str] | None] = []
+    eligible: list[bool] = []
+    for _, entry in entries:
+        eligible.append(
+            not (
+                entry.held
+                or entry.interrupted
+                or entry.uncertain
+                or entry.retired
+                or now - entry.created_at > _TTL_S
+                or _is_command_entry(entry, claude_commands=False)
+            )
+        )
+        if _attachment_count(entry.content):
+            proof = fingerprints.get(entry.delivery_attempt_id or "")
+            if (
+                isinstance(proof, list)
+                and len(proof) == 2
+                and type(proof[0]) is int
+                and 0 < proof[0] <= len(mirror)
+                and isinstance(proof[1], str)
+                and len(proof[1]) == 64
+            ):
+                candidates.append((proof[0], proof[1]))
+            else:
+                candidates.append(None)
+        else:
+            adapted = normalize_message_content(entry.content)
+            candidates.append(normalize_paste_text(assemble_input_text(adapted)))
+
+    match: list[tuple[str, _Entry]] = []
+    for start in range(len(entries)):
+        offset = 0
+        can_settle = True
+        # Search even over-cap spans for ambiguity; only acknowledge up to the cap.
+        for end in range(start, len(entries)):
+            candidate = candidates[end]
+            can_settle = can_settle and eligible[end]
+            if candidate is None:
+                if mirror.startswith(("[Attached: ", "[Attachment "), offset):
+                    return []
+                break
+            if isinstance(candidate, str):
+                if not candidate or not mirror.startswith(candidate, offset):
+                    break
+                offset += len(candidate)
+            else:
+                length, digest = candidate
+                segment = mirror[offset : offset + length]
+                if (
+                    len(segment) != length
+                    or hashlib.sha256(segment.encode()).hexdigest() != digest
+                ):
+                    break
+                offset += length
+            if offset == len(mirror):
+                if (
+                    match
+                    or not can_settle
+                    or end == start
+                    or end - start >= _MAX_ENTRIES_PER_CONVERSATION
+                ):
+                    return []
+                match = entries[start : end + 1]
+                break
+            if mirror[offset] != "\n":
+                break
+            offset += 1
+    return match
 
 
 def has_pending(conversation_id: str) -> bool:

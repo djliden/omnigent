@@ -3421,3 +3421,65 @@ def test_draft_detected_when_single_long_paragraph_scrolled_with_more_lines() ->
     assert all(needle not in region for needle in needles)
     assert _mod._draft_in_input_region(pane, needles[0], baseline, tuple(needles[1:]))
     assert not _mod._draft_in_input_region(pane, needles[0], region, tuple(needles[1:]))
+
+
+def test_attachment_fingerprint_writers_keep_both_attempts_and_filter_mirrors(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from filelock import FileLock, Timeout
+
+    from omnigent.native.input_diagnostics import input_delivery_scope
+
+    first_write = threading.Event()
+    second_started = threading.Event()
+    release_first = threading.Event()
+    first, second = "a" * 32, "b" * 32
+    first_text = "[Attachment first.txt could not be loaded]"
+    second_text = "[Attached: /example/second.txt]\ncaption"
+    write_json = _mod.atomic_write_json
+    read_records = _mod._read_attachment_input_records
+
+    def locked_read(path, session_id, now):
+        # A separate lock object must not acquire the same lock during a write-side read.
+        with pytest.raises(Timeout), FileLock(f"{path}.lock", timeout=0):
+            pytest.fail("read/modify/write did not lock the read")
+        return read_records(path, session_id, now)
+
+    def paused_write(path, payload):
+        if not first_write.is_set():
+            first_write.set()
+            assert release_first.wait(timeout=2)
+        write_json(path, payload)
+
+    def record(attempt: str, text: str) -> None:
+        if attempt == second:
+            second_started.set()
+        with input_delivery_scope({"delivery_attempt_id": attempt}):
+            _mod.record_attachment_input_fingerprint(bridge_dir, "example", text)
+
+    monkeypatch.setattr(_mod, "atomic_write_json", paused_write)
+    monkeypatch.setattr(_mod, "_read_attachment_input_records", locked_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_task = pool.submit(record, first, first_text)
+        try:
+            assert first_write.wait(timeout=2)
+            second_task = pool.submit(record, second, second_text)
+            assert second_started.wait(timeout=2)
+        finally:
+            release_first.set()
+        first_task.result(timeout=2)
+        second_task.result(timeout=2)
+    monkeypatch.setattr(_mod, "_read_attachment_input_records", read_records)
+    match = _mod.matching_attachment_input_fingerprints
+    assert set(match(bridge_dir, "example", f"{first_text}\n{second_text}")) == {first, second}
+    assert set(match(bridge_dir, "example", f"prefix\n{second_text}")) == {second}
+    assert match(bridge_dir, "example", f"prefix\n{second_text} changed") == {}
+    assert match(bridge_dir, "other", f"{first_text}\n{second_text}") == {}
+    path = bridge_dir / _mod._ATTACHMENT_INPUT_FINGERPRINTS_FILE
+    assert "first.txt" not in path.read_text() and "second.txt" not in path.read_text()
+    data = json.loads(path.read_text())
+    data["entries"][0][-1] -= _mod._ATTACHMENT_INPUT_FINGERPRINT_TTL_S + 1
+    write_json(path, data)
+    assert set(match(bridge_dir, "example", f"{first_text}\n{second_text}")) == {second}

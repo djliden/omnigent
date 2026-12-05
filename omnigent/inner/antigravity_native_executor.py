@@ -68,7 +68,9 @@ from omnigent.harnesses.antigravity_native.bridge import (
     inject_user_message_via_tui,
     is_placeholder_conversation_id,
     read_bridge_state,
+    record_attachment_input_fingerprint,
 )
+from omnigent.harnesses.antigravity_native.paste import assemble_input_text
 from omnigent.harnesses.antigravity_native.rpc import (
     cancel_cascade_steps,
     resolve_language_server_port,
@@ -140,7 +142,7 @@ class AntigravityNativeExecutor(Executor):
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
-        outcome = await self._deliver(text)
+        outcome = await self._deliver(text, has_attachments=_has_attachments(content))
         return outcome is None
 
     async def interrupt_session(self, session_key: str) -> bool:
@@ -234,17 +236,25 @@ class AntigravityNativeExecutor(Executor):
             except PermanentLLMError as exc:
                 yield ExecutorError(message=describe_exception(exc))
                 return
-        text = _latest_user_text(messages, self._bridge_dir)
+        content = next(
+            (
+                message.get("content")
+                for message in reversed(messages)
+                if message.get("role") == "user"
+            ),
+            None,
+        )
+        text = _content_to_text(content, self._bridge_dir)
         if not text:
             yield ExecutorError(message="Antigravity native turn had no user text to send")
             return
-        outcome = await self._deliver(text)
+        outcome = await self._deliver(text, has_attachments=_has_attachments(content))
         if outcome is not None:
             yield ExecutorError(message=outcome)
         else:
             yield TurnComplete(response=None)
 
-    async def _deliver(self, text: str) -> str | None:
+    async def _deliver(self, text: str, *, has_attachments: bool = False) -> str | None:
         """
         Deliver one message to agy by typing it into the agy TUI.
 
@@ -274,6 +284,7 @@ class AntigravityNativeExecutor(Executor):
         discovers/binds — see :mod:`omnigent.harnesses.antigravity_native.reader`).
 
         :param text: User message text to deliver.
+        :param has_attachments: Capture the actual rendered attachment input for reconciliation.
         :returns: ``None`` on success, or a human-readable error string when the
             turn could not be delivered to the TUI (e.g. the agy pane exited).
         """
@@ -286,6 +297,10 @@ class AntigravityNativeExecutor(Executor):
                 return "Antigravity native bridge state is missing"
             if not _session_is_active(state.session_id, self._request_session_id):
                 return "Antigravity native session is no longer active"
+            if has_attachments:
+                await asyncio.to_thread(
+                    record_attachment_input_fingerprint, self._bridge_dir, state.session_id, text
+                )
             try:
                 await asyncio.to_thread(
                     inject_user_message_via_tui,
@@ -417,20 +432,11 @@ def _dig(obj: object, *keys: str) -> object:
     return current
 
 
-def _latest_user_text(messages: list[Message], bridge_dir: Path) -> str:
-    """
-    Extract the latest user message's text from the executor message list.
-
-    :param messages: Executor message list.
-    :param bridge_dir: Bridge directory; image/file attachments are
-        materialized underneath it and referenced by path.
-    :returns: The user's text (string + content-block shapes flattened), or
-        ``""`` when there is no user text to send.
-    """
-    for message in reversed(messages):
-        if message.get("role") == "user":
-            return _content_to_text(message.get("content"), bridge_dir)
-    return ""
+def _has_attachments(content: EnqueuedContent) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") in {"input_file", "input_image"}
+        for block in content
+    )
 
 
 def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
@@ -452,23 +458,16 @@ def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
         ``""`` when no text is present.
     """
     if isinstance(content, str):
-        return content.strip()
+        return assemble_input_text(content)
     if isinstance(content, list):
         from omnigent.inner.native_attachments import attachment_reference_line
 
-        attachment_lines: list[str] = []
-        text_parts: list[str] = []
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            block_type = block.get("type", "")
-            if block_type in ("input_text", "text"):
-                text = block.get("text")
-                if isinstance(text, str) and text:
-                    text_parts.append(text)
-            elif block_type in ("input_image", "input_file"):
-                attachment_lines.append(attachment_reference_line(block, bridge_dir))
-        return "\n".join(attachment_lines + text_parts).strip()
+        attachment_lines = [
+            attachment_reference_line(block, bridge_dir)
+            for block in content
+            if isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+        ]
+        return assemble_input_text(content, attachment_lines)
     if content is None:
         return ""
     return json.dumps(content, ensure_ascii=True)

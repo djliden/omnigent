@@ -75,6 +75,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     AntigravityNativeBridgeState,
     agy_conversation_db,
     is_placeholder_conversation_id,
+    matching_attachment_input_fingerprints,
     read_bridge_state,
     read_tmux_info,
     update_conversation_id,
@@ -104,6 +105,7 @@ from omnigent.harnesses.antigravity_native.steps import (
     _tool_call_block,
     _tool_call_id,
     _trajectory_id,
+    _user_input_text,
     map_step_to_events,
     output_reasoning_delta_event,
     output_text_delta_event,
@@ -1219,6 +1221,7 @@ async def supervise_reader(
         seen=set(),
         interacted=set(),
         port=port,
+        bridge_dir=bridge_dir,
     )
 
     # Task T-G: the rotation detector records the new cascade id here and the
@@ -1470,6 +1473,7 @@ class _ReaderState:
 
     seen: set[_StepKey]
     interacted: set[_StepKey]
+    bridge_dir: Path | None = None
     prefixes: dict[int, str] = field(default_factory=dict)
     delta_chunks: dict[int, int] = field(default_factory=dict)
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
@@ -1721,6 +1725,7 @@ async def _process_committed_step(
             cascade_id=cascade_id,
             turn_active=state.turn_active,
             close_on_reply=close_on_reply,
+            bridge_dir=state.bridge_dir,
         )
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
@@ -2501,6 +2506,7 @@ async def _emit_step(
     cascade_id: str,
     turn_active: bool,
     close_on_reply: bool = True,
+    bridge_dir: Path | None = None,
 ) -> bool:
     """
     Emit one new step's status edges + mapped conversation items.
@@ -2516,6 +2522,7 @@ async def _emit_step(
     :param cascade_id: agy cascade id (namespaces response/call ids).
     :param turn_active: Whether a turn is currently considered open on entry.
     :param close_on_reply: Whether a text reply can close the turn without a status check.
+    :param bridge_dir: Local bridge with exact attachment input fingerprints, if available.
     :returns: The updated ``turn_active`` flag after this step.
     """
     if _is_user_turn_step(step) and not turn_active:
@@ -2527,6 +2534,15 @@ async def _emit_step(
         # Include item type so a tool call and its result remain separate items.
         identity = json.dumps([cascade_id, _step_key(step), event.data["item_type"]])
         event.data["source_id"] = "agy:" + hashlib.sha256(identity.encode()).hexdigest()
+        if bridge_dir is not None and _is_user_turn_step(step):
+            fingerprints = await asyncio.to_thread(
+                matching_attachment_input_fingerprints,
+                bridge_dir,
+                session_id,
+                _user_input_text(step.get("userInput")),
+            )
+            if fingerprints:
+                event.data["attachment_input_fingerprints"] = fingerprints
         await _post_event(client, session_id, event)
 
     if turn_active and _is_turn_close_step(step, close_on_reply=close_on_reply):

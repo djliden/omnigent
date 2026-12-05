@@ -1,7 +1,9 @@
 """Durable native-message decisions can be joined to their original web input."""
 
+import hashlib
 import json
 import logging
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -544,3 +546,403 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
         await stream.aclose()
         await service.shutdown()
         logger.removeHandler(caplog.handler)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("followup_count", [2, 3])
+async def test_agy_joined_user_input_settles_each_followup(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, followup_count: int, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native.steps import map_step_to_events
+    from omnigent.inner.antigravity_native_executor import _content_to_text
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Test", labels={"omnigent.wrapper": "antigravity-native-ui"}
+    )
+    contents = [
+        [{"type": "input_text", "text": "first\nwith a second line"}],
+        [
+            {"type": "input_file", "file_id": "file_example", "filename": "example.txt"},
+            {"type": "input_text", "text": "second"},
+        ],
+        [{"type": "input_text", "text": "third"}],
+    ][:followup_count]
+    ids = [
+        pending_inputs.record(conv.id, content, stable_id=f"{i + 1:032x}")
+        for i, content in enumerate(contents)
+    ]
+    later = pending_inputs.record(conv.id, [{"type": "input_text", "text": "unread"}])
+    rendered = [_content_to_text(content, tmp_path) for content in contents]
+    fingerprints = {
+        str(pending_inputs.delivery_attributes_for(conv.id, ids[1])["delivery_attempt_id"]): [
+            len(rendered[1]),
+            hashlib.sha256(rendered[1].encode()).hexdigest(),
+        ]
+    }
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+
+    async def mirror(role: str, text: str, source: str) -> str:
+        if role == "user":
+            step = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userResponse": text}}
+        else:
+            step = {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "plannerResponse": {"response": text},
+            }
+        [mapped] = map_step_to_events(step, conversation_id="example")
+        return await _persist_external_conversation_item(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    **mapped.data,
+                    "source_id": f"agy:{source}",
+                    "attachment_input_fingerprints": fingerprints,
+                },
+            ),
+            store,
+        )
+
+    def pending_ids() -> list[str]:
+        return [row["pending_id"] for row in pending_inputs.snapshot_for(conv.id)]
+
+    await mirror("assistant", "Old reply", "old-reply")
+    assert pending_ids() == [*ids, later]
+    joined = "\n".join(rendered)
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(role="user", content=content),
+                stable_id=f"{index + 1:032x}",
+                status="incomplete",
+            )
+            for index, content in enumerate(contents)
+        ],
+    )
+    first_item = await mirror("user", joined, "joined")
+    receipts = [
+        call.args[1]["data"]
+        for call in published.call_args_list
+        if call.args[1]["type"] == "session.input.consumed"
+    ]
+    assert [receipt["cleared_pending_id"] for receipt in receipts] == ids
+    assert pending_ids() == [later]
+    assert [receipt["data"]["content"] for receipt in receipts] == contents
+    assert len({receipt["item_id"] for receipt in receipts}) == followup_count
+    await mirror("assistant", "Reply to the follow-ups", "joined-reply")
+    rows = store.list_items(conv.id, order="asc").data
+    assert [row.data.role for row in rows] == [
+        "assistant",
+        *["user"] * followup_count,
+        "assistant",
+    ]
+    assert [row.data.content for row in rows[1:-1]] == contents
+    assert store.list_pending_inputs(conv.id) == []
+    assert len({row.response_id for row in rows[1:-1]}) == 1
+    assert [row.to_api_dict()["native_input_receipt"]["pending_id"] for row in rows[1:-1]] == ids
+    repeated = [pending_inputs.record(conv.id, content) for content in contents]
+    assert await mirror("user", joined, "joined") == first_item
+    assert pending_ids() == [later, *repeated]
+    assert len(store.list_items(conv.id).data) == followup_count + 2
+    assert (
+        sum(call.args[1]["type"] == "session.input.consumed" for call in published.call_args_list)
+        == followup_count
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["rollback", "duplicate_anchor", "other_harness", "no_source", "unrelated"]
+)
+async def test_joined_native_settlement_is_atomic_and_opt_in(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    wrapper = "claude-native-ui" if mode == "other_harness" else "antigravity-native-ui"
+    conv = store.create_conversation(title="Example", labels={"omnigent.wrapper": wrapper})
+    # A prefix skip and both consumed entries must stay held at their original
+    # positions even if a local send arrives during a failing append.
+    ids = [
+        pending_inputs.record(conv.id, [{"type": "input_text", "text": text}])
+        for text in ("older", "first", "second", "unread")
+    ]
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "not first\nsecond" if mode == "unrelated" else "first\nsecond",
+                    }
+                ],
+            },
+            **({} if mode == "no_source" else {"source_id": "example:joined"}),
+        },
+    )
+    original_append = store.append
+    racing = []
+
+    def race_append(session_id, batch, *, dedupe_anchor=None):
+        assert dedupe_anchor is not None and len(batch) == 4
+        assert pending_inputs.pending_ids(session_id) == [ids[-1]]
+        racing.append(
+            pending_inputs.record(session_id, [{"type": "input_text", "text": "racing"}])
+        )
+        if mode == "rollback":
+            raise RuntimeError("append failed")
+        original_append(session_id, [batch[2]])
+        return original_append(session_id, batch, dedupe_anchor=dedupe_anchor)
+
+    if mode == "rollback":
+        monkeypatch.setattr(store, "append", race_append)
+        with pytest.raises(RuntimeError, match="append failed"):
+            await _persist_external_conversation_item(conv.id, conv, body, store)
+        assert pending_inputs.pending_ids(conv.id) == [*ids, *racing]
+        assert store.list_items(conv.id).data == []
+        published.assert_not_called()
+        monkeypatch.setattr(store, "append", original_append)
+    elif mode == "duplicate_anchor":
+        monkeypatch.setattr(store, "append", race_append)
+    await _persist_external_conversation_item(conv.id, conv, body, store)
+    receipts = [
+        call.args[1]["data"]["cleared_pending_id"]
+        for call in published.call_args_list
+        if call.args[1]["type"] == "session.input.consumed"
+    ]
+    if mode == "rollback":
+        assert receipts == ids[:3]
+        assert pending_inputs.pending_ids(conv.id) == [ids[-1], *racing]
+    elif mode == "duplicate_anchor":
+        assert pending_inputs.pending_ids(conv.id) == [*ids, *racing]
+        assert len(store.list_items(conv.id).data) == 1
+        published.assert_not_called()
+    else:
+        # Deliberately retain the unrelated mirror's legacy single FIFO attribution.
+        assert receipts == ids[:1]
+        assert pending_inputs.pending_ids(conv.id) == ids[1:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("file_mode", "mirror_mode"),
+    [
+        ("resolved", "exact"),
+        ("unresolved", "exact"),
+        ("resolved", "changed"),
+        ("unresolved", "changed"),
+        ("resolved", "unavailable"),
+        ("resolved", "wrong_attempt"),
+    ],
+)
+async def test_agy_join_verifies_executor_attachment_payload(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file_mode: str, mirror_mode: str
+) -> None:
+    import httpx
+
+    from omnigent.harnesses.antigravity_native import reader
+    from omnigent.harnesses.antigravity_native.bridge import (
+        AntigravityNativeBridgeState,
+        write_bridge_state,
+    )
+    from omnigent.inner import antigravity_native_executor
+    from omnigent.native.input_diagnostics import input_delivery_scope
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Example", labels={"omnigent.wrapper": "antigravity-native-ui"}
+    )
+    first = pending_inputs.record(conv.id, [{"type": "input_text", "text": "first"}])
+    attachment = {"type": "input_file", "filename": "expected.txt"}
+    caption = [] if mirror_mode == "exact" else [{"type": "input_text", "text": "caption"}]
+    file_id = pending_inputs.record(conv.id, [{**attachment, "file_id": "file_example"}, *caption])
+    later = pending_inputs.record(conv.id, [{"type": "input_text", "text": "later"}])
+    attrs = pending_inputs.delivery_attributes_for(conv.id, file_id)
+    if mirror_mode == "wrong_attempt":
+        attrs = {**attrs, "delivery_attempt_id": "a" * 32}
+    write_bridge_state(
+        tmp_path, AntigravityNativeBridgeState(session_id=conv.id, conversation_id="example")
+    )
+    injected = Mock()
+    monkeypatch.setattr(antigravity_native_executor, "inject_user_message_via_tui", injected)
+    executor = antigravity_native_executor.AntigravityNativeExecutor(bridge_dir=tmp_path)
+    block = {**attachment, "file_id": "file_example"}
+    if file_mode == "resolved":
+        block = {**attachment, "file_data": "data:text/plain;base64,ZXhhbXBsZQ=="}
+    with input_delivery_scope(attrs):
+        assert await executor.enqueue_session_message(conv.id, [block, *caption])
+    rendered = injected.call_args.kwargs["content"]
+    assert "expected.txt" in rendered
+    assert rendered.startswith("[Attached: " if file_mode == "resolved" else "[Attachment ")
+    if mirror_mode == "changed":
+        rendered = rendered.replace("expected.txt", "different.txt")
+
+    async def persist(_client, session_id, event):
+        if event.event_type == "external_conversation_item":
+            await _persist_external_conversation_item(
+                session_id, conv, SessionEventInput(type=event.event_type, data=event.data), store
+            )
+
+    monkeypatch.setattr(reader, "_post_event", persist)
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+    async with httpx.AsyncClient() as client:
+        await reader._emit_step(
+            {
+                "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                "userInput": {"userResponse": f"first\n{rendered}"},
+            },
+            client=client,
+            session_id=conv.id,
+            cascade_id="example",
+            turn_active=False,
+            bridge_dir=None if mirror_mode == "unavailable" else tmp_path,
+        )
+    receipts = [
+        call.args[1]["data"]["cleared_pending_id"]
+        for call in published.call_args_list
+        if call.args[1]["type"] == "session.input.consumed"
+    ]
+    if mirror_mode == "exact":
+        assert receipts == [first, file_id]
+        assert pending_inputs.pending_ids(conv.id) == [later]
+        assert store.list_items(conv.id).data[1].data.content == [
+            {**attachment, "file_id": "file_example"}
+        ]
+    else:
+        # A miss preserves the existing single FIFO fallback, not a plural match.
+        assert receipts == [first]
+        assert pending_inputs.pending_ids(conv.id) == [file_id, later]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authored", ["line1\r\nline2", "line1\nli\x1bne2"])
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_agy_join_uses_pasted_text_and_rejects_equivalent_groups(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, authored: str, repeat: bool
+) -> None:
+    from omnigent.harnesses.antigravity_native.bridge import _paste_payload_bytes
+    from omnigent.harnesses.antigravity_native.steps import map_step_to_events
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Example", labels={"omnigent.wrapper": "antigravity-native-ui"}
+    )
+    consumed = (authored, "tail")
+    unread = ("line1\nline2", "tail") if repeat else ("unread",)
+    ids = [
+        pending_inputs.record(conv.id, [{"type": "input_text", "text": text}])
+        for text in (*consumed, *unread)
+    ]
+    mirror = "\n".join(
+        _paste_payload_bytes(text).decode().replace("\r", "\n") for text in consumed
+    )
+    assert mirror == "line1\nline2\ntail"
+    [mapped] = map_step_to_events(
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userResponse": mirror}},
+        conversation_id="example",
+    )
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+    body = SessionEventInput(
+        type=mapped.event_type, data={**mapped.data, "source_id": "agy:joined-control"}
+    )
+    item_id = await _persist_external_conversation_item(conv.id, conv, body, store)
+    assert await _persist_external_conversation_item(conv.id, conv, body, store) == item_id
+    receipts = [
+        call.args[1]["data"]["cleared_pending_id"]
+        for call in published.call_args_list
+        if call.args[1]["type"] == "session.input.consumed"
+    ]
+    # Ambiguity falls back to the unchanged single FIFO receipt, never an
+    # undelivered classification or any receipt for the later equivalent pair.
+    settled = 1 if repeat else 2
+    assert receipts == ids[:settled]
+    assert pending_inputs.pending_ids(conv.id) == ids[settled:]
+    rows = store.list_items(conv.id).data
+    assert len(rows) == settled
+    assert all(row.type == "message" for row in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", ["singleton", "empty_block", "unverified_file", "excluded_file"]
+)
+async def test_agy_join_only_settles_a_unique_explainable_span(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str
+) -> None:
+    from omnigent.harnesses.antigravity_native.bridge import _paste_payload_bytes
+    from omnigent.harnesses.antigravity_native.steps import map_step_to_events
+    from omnigent.inner.antigravity_native_executor import _content_to_text
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+
+    def text(*parts: str) -> list[dict[str, str]]:
+        return [{"type": "input_text", "text": part} for part in parts]
+
+    file = [{"type": "input_file", "filename": "example.txt"}]
+    tail = text("tail")
+    if scenario == "singleton":
+        consumed, unread = [text("li\x1bne\ntail")], [text("line"), tail]
+    elif scenario == "empty_block":
+        consumed, unread = [text("one", "", "two"), tail], [text("one\n\ntwo"), tail]
+    elif scenario == "unverified_file":
+        consumed, unread = (
+            [file, tail],
+            [text("[Attachment example.txt could not be loaded]"), tail],
+        )
+    else:
+        consumed, unread = [text("line"), tail], [text("unread")]
+    # In this control an earlier unverified file cannot explain any span of
+    # the observed mirror: it contains no rendered attachment marker.
+    skipped = [file] if scenario == "excluded_file" else []
+
+    def render(content: list[dict[str, str]]) -> str:
+        [message] = _translate_input_to_messages(
+            [{"type": "message", "role": "user", "content": content}]
+        )
+        return (
+            _paste_payload_bytes(_content_to_text(message["content"], tmp_path))
+            .decode()
+            .replace("\r", "\n")
+        )
+
+    mirror = "\n".join(map(render, consumed))
+    if not skipped:
+        assert mirror == "\n".join(map(render, unread))
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Example", labels={"omnigent.wrapper": "antigravity-native-ui"}
+    )
+    ids = [pending_inputs.record(conv.id, content) for content in [*skipped, *consumed, *unread]]
+    [mapped] = map_step_to_events(
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userResponse": mirror}},
+        conversation_id="example",
+    )
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+    body = SessionEventInput(type=mapped.event_type, data={**mapped.data, "source_id": "agy:span"})
+    item_id = await _persist_external_conversation_item(conv.id, conv, body, store)
+    assert await _persist_external_conversation_item(conv.id, conv, body, store) == item_id
+    receipts = [
+        call.args[1]["data"]["cleared_pending_id"]
+        for call in published.call_args_list
+        if call.args[1]["type"] == "session.input.consumed"
+    ]
+    settled = 3 if skipped else 1
+    assert receipts == ids[:settled]
+    assert pending_inputs.pending_ids(conv.id) == ids[settled:]
+    assert [row.type for row in store.list_items(conv.id).data] == (
+        ["message", "error", "message", "message"] if skipped else ["message"]
+    )

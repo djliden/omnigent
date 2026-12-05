@@ -756,3 +756,42 @@ def test_content_to_text_handles_string_blocks_none_and_other(tmp_path: Path) ->
     assert _content_to_text(None, tmp_path) == ""
     # Defensive fallback for an unexpected shape: encoded, not crashed.
     assert _content_to_text(123, tmp_path) == "123"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("  first\r\nsecond\rthird  ", "first\nsecond\nthird"),
+        ([{"text": "one"}, {"text": ""}, {"text": "two"}], "one\n\ntwo"),
+        ([{"type": "input_text", "text": "li\x1bne\tend"}], "line\tend"),
+        ([{"text": "one"}, {"type": "other"}, {"text": "two"}], "one\ntwo"),
+        (
+            [
+                {"type": "input_audio"},
+                {"type": "input_text", "text": "one"},
+                {"type": "input_text", "text": ""},
+                {"type": "text", "text": "two"},
+            ],
+            "one\ntwo",
+        ),
+    ],
+)
+def test_antigravity_receipt_text_agrees_with_adapter_and_paste(
+    content: str | list[dict[str, str]], expected: str, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.antigravity_native.bridge import _paste_payload_bytes
+    from omnigent.harnesses.antigravity_native.paste import (
+        assemble_input_text,
+        normalize_paste_text,
+    )
+    from omnigent.inner.message_content import normalize_message_content
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+
+    [message] = _translate_input_to_messages(
+        [{"type": "message", "role": "user", "content": content}]
+    )
+    rendered = executor_mod._content_to_text(message["content"], tmp_path)
+    assert _paste_payload_bytes(rendered).decode().replace("\r", "\n") == expected
+    assert (
+        normalize_paste_text(assemble_input_text(normalize_message_content(content))) == expected
+    )

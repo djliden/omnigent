@@ -1351,3 +1351,50 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
     [skipped] = match.skipped
     assert skipped.content == [_text_block(older)]
     assert match.uncertain == []
+
+
+@pytest.mark.parametrize("gap", ["ordinary", "held", "interrupted", "uncertain"])
+def test_antigravity_join_does_not_cross_queue_gaps(gap: str) -> None:
+    conv = "conv"
+    if gap == "uncertain":
+        pending_inputs.record(conv, [_text_block("first")])
+        pending_inputs.mark_uncertain(conv)
+        pending_inputs.record(conv, [_text_block("second")])
+    else:
+        pending_inputs.record(conv, [_text_block("first")])
+        middle = pending_inputs.record(conv, [_text_block("!gap" if gap == "held" else "gap")])
+        pending_inputs.record(conv, [_text_block("second")])
+        if gap == "held":
+            pending_inputs.resolve_shell_command(conv, "gap", hold=True)
+        elif gap == "interrupted":
+            pending_inputs.mark_interrupted(conv, [middle])
+    before = pending_inputs.snapshot_for(conv)
+    result = pending_inputs.resolve_matching_text(conv, "first\nsecond", antigravity_joined=True)
+    assert result.matched is None and not result.joined
+    assert pending_inputs.snapshot_for(conv) == before
+
+
+@pytest.mark.parametrize(
+    "mirror",
+    ["first  phrase\nsecond", "unrelated\nfirst phrase\nsecond", "first phrase\nsecond\nunread"],
+)
+def test_antigravity_join_does_not_match_nonidentical_text(mirror: str) -> None:
+    conv = "conv"
+    for text in ("first phrase", "second", "another"):
+        pending_inputs.record(conv, [_text_block(text)])
+    result = pending_inputs.resolve_matching_text(conv, mirror, antigravity_joined=True)
+    assert result.matched is None and not result.joined
+
+
+def test_antigravity_prefers_one_multiline_input_even_with_attachments() -> None:
+    conv = "conv"
+    pending_inputs.record(conv, [_text_block("first")])
+    pending_inputs.record(conv, [_text_block("second")])
+    single = pending_inputs.record(
+        conv, [_text_block("first\nsecond"), {"type": "input_file", "file_id": "file_example"}]
+    )
+    result = pending_inputs.resolve_matching_text(
+        conv, "[Attached: /example/file.txt]\nfirst\nsecond", antigravity_joined=True
+    )
+    assert result.matched is not None and result.matched.pending_id == single
+    assert result.match_method == "attachment_normalized_text" and not result.joined

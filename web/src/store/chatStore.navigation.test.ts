@@ -1237,6 +1237,26 @@ describe("chatStore — switchTo", () => {
     },
   );
 
+  it("cold bind preserves a distinct unread suffix and clears the exact replayed receipt", async () => {
+    seedSession("conv_native", [
+      {
+        ...userMessage("resp_joined", "the prior message ends in unread"),
+        native_input_receipt: { pending_id: "pending_joined", stable_id: "stable_joined" },
+      },
+    ]);
+    seedPendingInputs("conv_native", [
+      {
+        pending_id: "pending_joined",
+        content: [{ type: "input_text", text: "the prior message ends in unread" }],
+      },
+      { pending_id: "pending_unread", content: [{ type: "input_text", text: "unread" }] },
+    ]);
+    await useChatStore.getState().switchTo("conv_native");
+    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual([
+      "pending_unread",
+    ]);
+  });
+
   it("drops a snapshot pending_input whose message already committed (no resume re-inject)", async () => {
     // Regression: a native pending_inputs entry whose message DID
     // round-trip into history (or a ghost the TUI never accepted that

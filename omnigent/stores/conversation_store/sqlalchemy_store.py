@@ -3553,6 +3553,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         items: list[NewConversationItem],
+        *,
+        dedupe_anchor: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation.
@@ -3565,6 +3567,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
+        :param dedupe_anchor: If this item already exists, skip the whole batch
+            and return only the deduplicated anchor.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
@@ -3694,6 +3698,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         for row, data in zip(existing_rows, decoded, strict=True)
                     }
                 )
+                if dedupe_anchor is not None and dedupe_anchor in deduped_by_id:
+                    return [deduped_by_id[dedupe_anchor]]
                 if all(item.stable_id in existing_by_id for item in items):
                     # Pure duplicate re-post: nothing inserts, so leave
                     # ``updated_at`` and the position counter untouched — a

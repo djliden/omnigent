@@ -20,6 +20,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from filelock import FileLock, Timeout
+
+from omnigent.harnesses.antigravity_native.paste import normalize_paste_text
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -39,6 +42,10 @@ _STATE_FILE = "state.json"
 # the tmux/TUI section at the end of this module). Written by the runner after
 # the agy terminal launches; read by the executor's first-turn bootstrap.
 _TMUX_FILE = "tmux.json"
+_ATTACHMENT_INPUT_FINGERPRINTS_FILE = "attachment-input-fingerprints.json"
+_MAX_ATTACHMENT_INPUT_FINGERPRINTS = 64
+_ATTACHMENT_INPUT_FINGERPRINT_TTL_S = 600
+_ATTACHMENT_INPUT_LINE = re.compile(r"^\[Attach(?:ed: |ment )", re.MULTILINE)
 _BRIDGE_ROOT = native_bridge_common.native_bridge_data_dir() / "antigravity-native"
 _ORPHAN_RETENTION_SECONDS = 7 * 24 * 60 * 60
 
@@ -1152,7 +1159,7 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     :returns: None.
     """
     with _STATE_UPDATE_LOCK:
-        for runtime_file in (_STATE_FILE, _TMUX_FILE):
+        for runtime_file in (_STATE_FILE, _TMUX_FILE, _ATTACHMENT_INPUT_FINGERPRINTS_FILE):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / runtime_file).unlink()
 
@@ -1531,6 +1538,99 @@ def _session_alive(socket_path: str, tmux_target: str) -> bool:
     return proc.returncode == 0
 
 
+def _read_attachment_input_records(
+    path: Path, session_id: str, now: float
+) -> dict[str, tuple[int, str, float]]:
+    """Read only recent records for the requested session."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("session_id") != session_id:
+        return {}
+    entries = data.get("entries")
+    if not isinstance(entries, list) or len(entries) > _MAX_ATTACHMENT_INPUT_FINGERPRINTS:
+        return {}
+    records: dict[str, tuple[int, str, float]] = {}
+    for row in entries:
+        if not isinstance(row, list) or len(row) != 4:
+            continue
+        attempt, length, digest, created = row
+        if (
+            isinstance(attempt, str)
+            and type(length) is int
+            and length > 0
+            and isinstance(digest, str)
+            and len(digest) == 64
+            and isinstance(created, (float, int))
+            and 0 <= now - created <= _ATTACHMENT_INPUT_FINGERPRINT_TTL_S
+        ):
+            records[attempt] = (length, digest, created)
+    return records
+
+
+def matching_attachment_input_fingerprints(
+    bridge_dir: Path, session_id: str, mirror: str
+) -> dict[str, list[int | str]]:
+    """Forward only write-side digests that occur at whole-line boundaries in this mirror."""
+    starts: list[int] = []
+    for marker in _ATTACHMENT_INPUT_LINE.finditer(mirror):
+        if len(starts) == _MAX_ATTACHMENT_INPUT_FINGERPRINTS:
+            return {}  # Leave pathological mirrors to legacy attribution.
+        starts.append(marker.start())
+    if not starts or "\n" not in mirror:
+        return {}
+    records = _read_attachment_input_records(
+        bridge_dir / _ATTACHMENT_INPUT_FINGERPRINTS_FILE, session_id, time.time()
+    )
+    result: dict[str, list[int | str]] = {}
+    for attempt, (length, digest, _) in records.items():
+        for start in starts:
+            end = start + length
+            if end > len(mirror) or (end < len(mirror) and mirror[end] != "\n"):
+                continue
+            if hashlib.sha256(mirror[start:end].encode()).hexdigest() == digest:
+                result[attempt] = [length, digest]
+                break
+    return result
+
+
+def record_attachment_input_fingerprint(bridge_dir: Path, session_id: str, text: str) -> None:
+    """Describe precisely what will be pasted for this forwarded attachment input."""
+    from omnigent.native.input_diagnostics import current_input_attributes
+
+    attempt = current_input_attributes().get("delivery_attempt_id")
+    if not isinstance(attempt, str):
+        return
+    pasted = normalize_paste_text(text)
+    digest = hashlib.sha256(pasted.encode()).hexdigest()
+    path = bridge_dir / _ATTACHMENT_INPUT_FINGERPRINTS_FILE
+    try:
+        # More than one executor process can use a bridge. Lock the read and
+        # prune as well as the fixed-temp atomic replace; readers can stay lock-free.
+        with FileLock(f"{path}.lock", mode=0o600, timeout=0.5):
+            now = time.time()
+            records = _read_attachment_input_records(path, session_id, now)
+            records.pop(attempt, None)
+            records[attempt] = (len(pasted), digest, now)
+            atomic_write_json(
+                path,
+                {
+                    "session_id": session_id,
+                    "entries": [
+                        [key, *value]
+                        for key, value in list(records.items())[
+                            -_MAX_ATTACHMENT_INPUT_FINGERPRINTS:
+                        ]
+                    ],
+                },
+            )
+    except (OSError, Timeout):
+        # An unavailable receipt must not refuse a user's send. The server
+        # won't infer a multi-input match for an unverified attachment.
+        _logger.debug("Antigravity attachment input fingerprint unavailable", exc_info=True)
+
+
 def _paste_payload_bytes(text: str) -> bytes:
     r"""
     Encode text for ``tmux load-buffer``.
@@ -1543,19 +1643,7 @@ def _paste_payload_bytes(text: str) -> bytes:
     :param text: Raw message text.
     :returns: The encoded paste payload.
     """
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    body = bytearray()
-    for ch in normalized:
-        if ch == "\n":
-            body.append(0x0D)
-            continue
-        if ch == "\t":
-            body.append(0x09)
-            continue
-        if ord(ch) < 0x20:
-            continue
-        body.extend(ch.encode("utf-8"))
-    return bytes(body)
+    return normalize_paste_text(text).replace("\n", "\r").encode()
 
 
 def _submit_needles(content: str) -> list[str]:

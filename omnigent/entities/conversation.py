@@ -373,6 +373,13 @@ def message_label(label: object) -> str | None:
     return None
 
 
+class NativeInputReceipt(BaseModel):
+    """Identifies the optimistic submission settled by one committed native item."""
+
+    pending_id: str
+    stable_id: str | None = None
+
+
 class MessageData(BaseModel):
     """
     Data for a message item (user or assistant).
@@ -401,6 +408,8 @@ class MessageData(BaseModel):
     :param origin: What sent a user message no human typed, e.g. ``"loop"`` for
         a recurring prompt. Client-settable presentation and acknowledgement
         metadata, never an authorization signal; ``None`` for ordinary input.
+    :param native_input_receipt: Exact reconciliation identity for a member of a
+        joined native input, also available if the live receipt was missed.
     :param subagent_return_id: Native task id of an explicitly completed child.
     :param phase: Assistant-only harness label for the message, e.g. Codex
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
@@ -414,6 +423,9 @@ class MessageData(BaseModel):
     agent: str | None = Field(default=None, serialization_alias="model")
     is_meta: bool = Field(default=False, exclude_if=lambda value: value is False)
     user_authored: bool = Field(default=False, exclude_if=lambda value: value is False)
+    native_input_receipt: NativeInputReceipt | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     origin: str | None = Field(default=None, exclude_if=lambda value: value is None)
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     interrupted: bool = Field(default=False, exclude_if=lambda value: value is False)

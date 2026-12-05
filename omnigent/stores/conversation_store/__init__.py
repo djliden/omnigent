@@ -1061,6 +1061,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         items: list[NewConversationItem],
+        *,
+        dedupe_anchor: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1081,6 +1083,8 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
+        :param dedupe_anchor: If this item already exists, skip the whole batch
+            and return only the deduplicated anchor.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """

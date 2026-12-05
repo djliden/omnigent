@@ -35,6 +35,8 @@ export interface MessageItem extends BaseItem {
   /** Explicit user action, possibly server-expanded skill instructions.
    * Independent of is_meta; client-settable by convention, not a trust signal. */
   user_authored?: boolean;
+  /** Exact pending submission reconciled by this native history item. */
+  native_input_receipt?: { pending_id: string; stable_id?: string | null };
   /** Message source, e.g. `"loop"`; used for display and pending-input reconciliation. */
   origin?: string;
   /** Hidden durable context such as injected skill instructions. */

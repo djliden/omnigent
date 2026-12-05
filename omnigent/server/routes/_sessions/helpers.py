@@ -3928,6 +3928,11 @@ def _parse_external_conversation_item(
     # Cap a native tool result so a multi-MB output isn't persisted + broadcast as one frame.
     if item_type == "function_call_output" and isinstance(item_data.get("output"), str):
         item_data = {**item_data, "output": cap_tool_output(item_data["output"])}
+    if item_type == "message" and "native_input_receipt" in item_data:
+        # Only the server can assign a pending receipt.
+        item_data = {
+            key: value for key, value in item_data.items() if key != "native_input_receipt"
+        }
     if item_type == "terminal_command":
         # Only the pending-input drain can establish submission ownership.
         item_data = {key: value for key, value in item_data.items() if key != "submission"}
@@ -8757,6 +8762,8 @@ def _build_new_item(
         payload schema for ``body.type``.
     """
     item_data = {"type": body.type, **body.data}
+    if body.type == "message":
+        item_data.pop("native_input_receipt", None)
     if body.type == "terminal_command":
         # Direct events do not drain a web submission, regardless of producer claims.
         item_data["submission"] = {} if item_data.get("kind") == "input" else None
@@ -9447,7 +9454,9 @@ def _extract_persistent_item_from_sse(
     if item_type == "function_call" and item.get("status") != "completed":
         return None
     try:
-        data = parse_item_data(item_type, item)
+        data = parse_item_data(
+            item_type, {key: value for key, value in item.items() if key != "native_input_receipt"}
+        )
     except (ValueError, TypeError):
         _logger.warning(
             "Failed to parse persistent item from SSE: %s",

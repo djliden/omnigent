@@ -240,6 +240,8 @@ export interface ResponseStartBlock {
  * user input directly, not as a block).
  */
 export interface UserMessageBlock {
+  /** Exact optimistic identity when a live joined receipt beat history hydration. */
+  nativeInputReceipt?: { pendingId: string; stableId?: string };
   type: "user_message";
   ctx: BlockContext;
   /** Same shape as `MessageItem.content` from the items API. */
