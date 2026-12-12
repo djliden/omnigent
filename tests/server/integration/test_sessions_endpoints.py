@@ -6897,6 +6897,52 @@ async def test_post_external_session_status_failed_forwards_persisted_assistant_
     assert "selected model" in error["message"]
 
 
+async def test_codex_standalone_error_reaches_session_history(
+    client: httpx.AsyncClient, tmp_path: Path
+) -> None:
+    """A turn can fail without producing a single transcript item."""
+    from omnigent.harnesses.codex_native import forwarder as codex
+    from omnigent.runner.tool_dispatch import execute_tool
+    from tests.harnesses.codex_native.forwarder._support import _seed_active_turn
+
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "codex-native"}}
+    )
+    session = await _create_session(client, agent["id"])
+    session_id = session["id"]
+    _seed_active_turn(tmp_path, "turn_123")
+    state = codex._CodexForwarderState()
+    error = {"message": "Model provider rejected the request."}
+    for method, payload in (
+        ("error", {"turnId": "turn_123", "willRetry": False, "error": error}),
+        ("turn/completed", {"turn": {"id": "turn_123", "status": "failed", "error": error}}),
+    ):
+        await codex._handle_event(
+            client,
+            session_id=session_id,
+            bridge_dir=tmp_path,
+            event={"method": method, "params": {"threadId": "thread_123", **payload}},
+            usage_coalescer=codex._SessionUsageCoalescer(client, session_id),
+            elicitation_tracker=codex._CodexElicitationTaskTracker(),
+            expected_thread_id="thread_123",
+            forwarder_state=state,
+        )
+
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["status"] == "failed"
+    assert snapshot["last_task_error"]["message"] == error["message"]
+    history = json.loads(
+        await execute_tool(
+            tool_name="sys_session_get_history",
+            arguments=json.dumps({"conversation_id": session_id}),
+            conversation_id="conv_caller",
+            server_client=client,
+        )
+    )
+    assert history["items"] == []
+    assert history.get("last_task_error") == {"code": "codex_turn_error", **error}
+
+
 @pytest.mark.parametrize(
     ("spec_harness", "harness_override", "expected_code"),
     [

@@ -8460,7 +8460,8 @@ async def _session_get_history_via_rest(
     Mirrors :class:`SysSessionGetHistoryTool`: returns
     ``{"conversation_id", "agent", "title", "items"}`` with items in
     chronological order. The target's ``agent``/``title`` come from its
-    session snapshot. Maps a 404 to ``session_not_found`` and a
+    session snapshot. Failed sessions also include the snapshot's
+    ``last_task_error`` code and message. Maps a 404 to ``session_not_found`` and a
     403/401 to ``session_out_of_tree`` (the server denied read access,
     so from the caller's vantage the target is outside the sessions it
     may read).
@@ -8523,14 +8524,24 @@ async def _session_get_history_via_rest(
     items.extend(
         pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
     )
-    return json.dumps(
-        {
-            "conversation_id": target_id,
-            "agent": meta.agent,
-            "title": meta.title,
-            "items": items,
-        }
-    )
+    result: _JsonObject = {
+        "conversation_id": target_id,
+        "agent": meta.agent,
+        "title": meta.title,
+        "items": items,
+    }
+    # Native turns can fail before the first transcript item is written.
+    if meta.last_task_error:
+        code = _optional_string(meta.last_task_error.get("code"))
+        message = _optional_string(meta.last_task_error.get("message"))
+        if code and message:
+            result["last_task_error"] = {
+                "code": code,
+                "message": _truncate_activity(
+                    message, max_chars=content_max_chars, offset_chars=content_offset_chars
+                ),
+            }
+    return json.dumps(result)
 
 
 async def _fetch_close_target(
@@ -8707,11 +8718,13 @@ class _PeekMeta:
         parked on, replayed on the snapshot from the Omnigent server's
         :mod:`omnigent.runtime.pending_elicitations` index. Empty list
         when the target has none (or the snapshot couldn't be read).
+    :param last_task_error: Snapshot error only while the session is failed.
     """
 
     agent: str | None
     title: str | None
     pending_elicitations: list[_JsonObject]
+    last_task_error: _JsonObject | None = None
 
 
 async def _fetch_peek_meta(
@@ -8719,18 +8732,16 @@ async def _fetch_peek_meta(
     server_client: httpx.AsyncClient,
 ) -> _PeekMeta:
     """
-    Fetch a session's title + pending elicitations for peek output.
+    Fetch a session's title, pending elicitations and current failure for peek output.
 
-    One snapshot read serves both peek's ``agent``/``title`` labels and
-    the parked-elicitation items it appends. Best-effort: returns empty
-    fields when the snapshot can't be read, so a miss degrades
-    gracefully (peek still returns the stored item tail) rather than
-    failing the whole call.
+    One snapshot read serves the labels, parked prompts and failure.
+    An unreadable snapshot leaves those fields empty so peek can
+    still return the stored item tail.
 
     :param target_id: The session whose snapshot to read.
     :param server_client: HTTP client pointed at the Omnigent server.
-    :returns: The parsed title plus any outstanding elicitation
-        payloads (all empty/``None`` on any miss).
+    :returns: The parsed title, pending prompts and current failure
+        (all empty/``None`` on any miss).
     """
     try:
         snap = await _get_session_metadata(server_client, target_id, timeout=30.0)
@@ -8744,7 +8755,16 @@ async def _fetch_peek_meta(
     parsed = _parse_session_title(_optional_string(body.get("title")))
     raw_pending = body.get("pending_elicitations")
     pending = _json_object_list(raw_pending)
-    return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
+    return _PeekMeta(
+        agent=parsed.agent,
+        title=parsed.title,
+        pending_elicitations=pending,
+        last_task_error=(
+            _string_object_dict(body.get("last_task_error"))
+            if body.get("status") == "failed"
+            else None
+        ),
+    )
 
 
 async def execute_tool(
